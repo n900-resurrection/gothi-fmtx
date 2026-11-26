@@ -1,0 +1,34 @@
+{
+  "title": "FM transmitter",
+  "type": "switch",
+  "requires": [
+    "/usr/bin/fmtx_client"
+  ],
+  "status": "fmtx_client 2>&1 | grep -q '^state=enabled$'",
+  "start": "fmtx_client -p1",
+  "stop": "fmtx_client -p0",
+  "info": "fmtx_client 2>&1 | sed -n 's/^rds_ps=\\(.*[^ ]\\) *$/Name: \\1/p'",
+  "labels": {
+    "on": "ON AIR",
+    "off": "OFF"
+  },
+  "confirm": "This will transmit on FM. Use it only where it is allowed. Start?",
+  "auto_off": 1800,
+  "level": {
+    "get": "fmtx_client 2>&1 | sed -n 's/^frequency=\\([0-9][0-9]*\\)$/\\1/p'",
+    "set": "fmtx_client -f{value}",
+    "min": 88100,
+    "max": 107900,
+    "step": 100,
+    "unit": "MHz",
+    "divisor": 1000,
+    "decimals": 1
+  },
+  "deed": "fmtx_toggle",
+  "deeds": {
+    "fmtx_toggle": {
+      "group": "modules",
+      "xp": 1
+    }
+  }
+}

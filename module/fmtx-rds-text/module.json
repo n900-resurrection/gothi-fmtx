@@ -1,0 +1,17 @@
+{
+  "title": "FM radio text",
+  "type": "ask",
+  "requires": [
+    "/usr/bin/fmtx_client"
+  ],
+  "hint": "Hello from the N900",
+  "animation": "L1_Waves_128x50",
+  "run": "v=$(printf '%s' \"$GOTHI_INPUT\" | cut -c1-64); fmtx_client -t \"$v\" >/dev/null 2>&1 && echo \"Radio text set: $v\" || echo \"Could not set the text\"",
+  "deed": "fmtx_rds",
+  "deeds": {
+    "fmtx_rds": {
+      "group": "modules",
+      "xp": 1
+    }
+  }
+}
