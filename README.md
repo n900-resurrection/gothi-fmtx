@@ -41,3 +41,7 @@ The test on the phone (`make -C apps/gothi-fmtx test`) never switches the transm
 **Not tested:** the actual transmission, the routing of the audio and the reception on a real radio. Those need a receiver and a place where it is allowed; the transmitter has never been switched on in these tests.
 
 Package: `gothi-fmtx`, depends on `gothi (>= 0.9.0)` and `fmtx-middleware`.
+
+## Sources
+
+- [cfmradio](https://github.com/kraziegent/cfmradio) (FM radio for the N900): how the receiver is powered (`n900-fmrx-enabler`, D-Bus) and where its audio goes (ALSA mixer of the codec, PulseAudio). The code of `fm-scan` is written from scratch; only what is needed to tune and read the signal strength is used.
