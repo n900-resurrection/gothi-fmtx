@@ -1,0 +1,465 @@
+#!/opt/python3/bin/python3
+"""fm-scan: finds free FM channels with the FM RECEIVER of the N900 (BCM2048). It never switches the transmitter on.
+
+The receiver listens on every channel of the band, one after the other (about a minute), and the channels where nothing is heard, and nothing
+is heard on the neighbours either, are the ones where the transmitter of the phone (or of another phone) will be clean.
+The headset must be plugged in: its cable is the antenna of the receiver (without it every channel looks empty).
+
+  fm-scan                 print the result in a terminal
+  fm-scan --blocks        blocks of short lines closed by an empty line (the page of the module in gothi)
+  fm-scan --apply         also set the frequency of the transmitter to the best channel (it stays off: fmtx_client -f, nothing is transmitted)
+  fm-scan --from 88100 --to 88500 --step 100      a part of the band (kHz)
+
+The receiver is powered by n900-fmrx-enabler, which keeps it only while the program that asked stays on the D-Bus and asks again from time to time:
+this program does both (libdbus through ctypes), and powers the chip down at the end. No root is needed (the user is in the group video)."""
+import argparse
+import ctypes
+import os
+import signal
+import subprocess
+import sys
+import time
+
+BAND = (87500, 108000)          # kHz, the region of the receiver (the sysfs of the driver tells the real one)
+TX_BAND = (88100, 107900)       # what the transmitter can do
+NEIGHBOUR_DB = (6, 14)          # how much weaker a neighbour (+-100 kHz, +-200 kHz) counts against a channel
+STATION_DB = 8                  # more than this above the floor is a station
+SPACING = 300                   # the best channels are at least this far from each other (kHz)
+ENABLER = ("de.pycage.FMRXEnabler", "/de/pycage/FMRXEnabler", "de.pycage.FMRXEnabler", "request")
+SYSFS = "/sys/class/i2c-adapter/i2c-3/3-0022/"
+RADIO_DEV = "/dev/radio1"
+
+
+def state_path():
+    return os.environ.get("FMSCAN_STATE") or os.path.join(os.path.expanduser("~"), ".config", "fm-scan", "channels.json")
+
+
+def save_scan(best, heard, full_band):
+    """Keep the result of a scan of the whole band: the free channels are what the transmitter should use (fm-scan --saved, --use)."""
+    if not full_band or not best:
+        return
+    import json
+    path = state_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    data = {"time": time.time(), "free": [{"khz": f, "dbm": own} for f, own, _w in best], "stations": [{"khz": f, "dbm": v} for f, v in heard[:10]]}
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, path)
+
+
+def load_saved():
+    import json
+    try:
+        with open(state_path()) as fh:
+            d = json.load(fh)
+        return [int(c["khz"]) for c in d["free"]], float(d["time"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return [], 0.0
+
+
+def ago(seconds):
+    if seconds < 90:
+        return "just now"
+    if seconds < 5400:
+        return "%d min ago" % (seconds // 60)
+    if seconds < 172800:
+        return "%d h ago" % (seconds // 3600)
+    return "%d days ago" % (seconds // 86400)
+
+
+def current_tx():
+    try:
+        r = subprocess.run(["fmtx_client"], capture_output=True, text=True, timeout=10)
+        for ln in (r.stdout + r.stderr).splitlines():
+            if ln.startswith("frequency="):
+                return int(ln.split("=", 1)[1])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
+
+
+def use_saved(now=None, set_freq=None, current=None):
+    """Set the transmitter (it is NOT switched on) to the next free channel of the last scan after the current frequency. Returns the lines to print."""
+    free, when = load_saved()
+    if not free:
+        return ["No saved scan.", "Run FM free channel", "first (headset in)."]
+    cur = current if current is not None else current_tx()
+    nxt = free[0]
+    if cur in free:
+        nxt = free[(free.index(cur) + 1) % len(free)]
+    (set_freq or (lambda k: subprocess.run(["fmtx_client", "-f%d" % k], capture_output=True, timeout=10)))(nxt)
+    age = (now or time.time()) - when
+    lines = ["Transmitter set to", "%s MHz (still off)" % mhz(nxt), "free channel %d of %d" % (free.index(nxt) + 1, len(free)), "scanned %s" % ago(age)]
+    if age > 86400:
+        lines.append("Old scan: the free")
+        lines.append("channels differ by place")
+    return lines
+
+
+def mhz(khz):
+    return "%.1f" % (khz / 1000.0)
+
+
+# ---- the ranking (pure functions, tested without a phone) ----
+
+def rank(levels, count=5, tx_band=TX_BAND):
+    """levels: {khz: rssi}. The quietest channels, best first, as [(khz, rssi, interference)]: the interference of a channel is its own level or, when louder,
+    the level of a neighbour reduced by a few dB (a strong station next door leaks into the channel)."""
+    freqs = sorted(levels)
+    step = (freqs[1] - freqs[0]) if len(freqs) > 1 else 100
+    scored = []
+    for f in freqs:
+        if not tx_band[0] <= f <= tx_band[1]:
+            continue
+        worst = levels[f]
+        for k, db in ((1, NEIGHBOUR_DB[0]), (2, NEIGHBOUR_DB[1])):
+            for g in (f - k * step, f + k * step):
+                if g in levels:
+                    worst = max(worst, levels[g] - db)
+        scored.append((worst, levels[f], f))
+    scored.sort()
+    best = []
+    for worst, own, f in scored:
+        if all(abs(f - b[0]) >= SPACING for b in best):
+            best.append((f, own, worst))
+        if len(best) >= count:
+            break
+    return best
+
+
+def stations(levels):
+    """Channels that are clearly louder than the floor, as [(khz, rssi)] strongest first (a station is on a peak, not on its shoulders)."""
+    if not levels:
+        return []
+    floor = min(levels.values())
+    freqs = sorted(levels)
+    peaks = []
+    for i, f in enumerate(freqs):
+        v = levels[f]
+        if v - floor < STATION_DB:
+            continue
+        left = levels[freqs[i - 1]] if i else -999
+        right = levels[freqs[i + 1]] if i + 1 < len(freqs) else -999
+        if v >= left and v >= right:
+            peaks.append((f, v))
+    peaks.sort(key=lambda p: -p[1])
+    return peaks
+
+
+def no_antenna(levels):
+    """With no antenna the receiver sees the same floor on every channel."""
+    return bool(levels) and max(levels.values()) - min(levels.values()) < 3 and max(levels.values()) <= -105
+
+
+# ---- the receiver ----
+
+class RadioError(Exception):
+    pass
+
+
+class Dbus:
+    """A private connection to the system bus: the enabler lets us have the receiver as long as this connection lives."""
+
+    def __init__(self):
+        self.lib = ctypes.CDLL("libdbus-1.so.3")
+
+        class Err(ctypes.Structure):
+            _fields_ = [("name", ctypes.c_char_p), ("message", ctypes.c_char_p), ("pad", ctypes.c_void_p * 4)]
+        self.Err = Err
+        lib = self.lib
+        lib.dbus_bus_get_private.restype = ctypes.c_void_p
+        lib.dbus_bus_get_private.argtypes = [ctypes.c_int, ctypes.POINTER(Err)]
+        lib.dbus_message_new_method_call.restype = ctypes.c_void_p
+        lib.dbus_message_new_method_call.argtypes = [ctypes.c_char_p] * 4
+        lib.dbus_connection_send_with_reply_and_block.restype = ctypes.c_void_p
+        lib.dbus_connection_send_with_reply_and_block.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(Err)]
+        lib.dbus_error_init.argtypes = [ctypes.POINTER(Err)]
+        lib.dbus_connection_close.argtypes = [ctypes.c_void_p]
+        lib.dbus_connection_unref.argtypes = [ctypes.c_void_p]
+        err = Err()
+        lib.dbus_error_init(ctypes.byref(err))
+        self.conn = lib.dbus_bus_get_private(1, ctypes.byref(err))          # DBUS_BUS_SYSTEM
+        if not self.conn:
+            raise RadioError("no system D-Bus (%s)" % (err.message or b"").decode())
+
+    def request(self):
+        err = self.Err()
+        self.lib.dbus_error_init(ctypes.byref(err))
+        msg = self.lib.dbus_message_new_method_call(*[s.encode() for s in ENABLER])
+        reply = self.lib.dbus_connection_send_with_reply_and_block(self.conn, msg, 10000, ctypes.byref(err))
+        if not reply:
+            raise RadioError("the FM receiver service did not answer (%s)" % (err.message or b"?").decode())
+
+    def close(self):
+        if self.conn:
+            self.lib.dbus_connection_close(self.conn)
+            self.lib.dbus_connection_unref(self.conn)
+            self.conn = None
+
+
+VIDIOC_S_FREQUENCY = 0x402C5639         # _IOW('V', 57, struct v4l2_frequency)
+VIDIOC_S_CTRL = 0xC008561C              # _IOWR('V', 28, struct v4l2_control)
+V4L2_CID_AUDIO_MUTE = 0x00980909
+V4L2_TUNER_RADIO = 1
+
+
+class Receiver:
+    """The BCM2048 as a normal user (no root): the V4L2 device /dev/radio1 (group video) tunes it; unmuting powers the chip and muting powers it down;
+    the signal strength is read from the sysfs of the driver (readable by everybody). The device is held open so the driver stays loaded."""
+
+    def __init__(self, sysfs=None, device=None, bus=None, renew=15.0):
+        self.sysfs = sysfs or os.environ.get("FMSCAN_SYSFS") or SYSFS
+        self.device = device or os.environ.get("FMSCAN_DEVICE") or RADIO_DEV
+        self.bus = bus
+        self.renew = renew
+        self.fd = None
+        self._asked = 0.0
+
+    def _r(self, name):
+        with open(self.sysfs + name) as f:
+            return f.read().strip()
+
+    def _ioctl(self, request, buf):
+        import fcntl
+        fcntl.ioctl(self.fd, request, buf)
+
+    def _ask(self):
+        if self.bus:
+            self.bus.request()
+        self._asked = time.monotonic()
+
+    def _mute(self, on):
+        import struct
+        self._ioctl(VIDIOC_S_CTRL, struct.pack("Ii", V4L2_CID_AUDIO_MUTE, 1 if on else 0))
+
+    def open(self):
+        try:
+            self._ask()
+        except OSError as e:
+            raise RadioError("cannot ask for the receiver: %s" % e)
+        for _ in range(30):                                  # the enabler loads the driver
+            if os.path.exists(self.device) and os.path.exists(self.sysfs + "fm_rssi"):
+                break
+            time.sleep(0.2)
+        else:
+            raise RadioError("the receiver driver did not appear (is /lib/modules/current the directory of the running kernel?)")
+        try:
+            self.fd = os.open(self.device, os.O_RDWR)
+        except OSError as e:
+            raise RadioError("cannot open %s (%s): the user must be in the group video" % (self.device, e.strerror))
+        self._power()
+
+    def _power(self):
+        try:
+            self._mute(False)                                # the driver powers the chip when it is unmuted (and nothing is routed to the speaker)
+        except OSError as e:
+            raise RadioError("the receiver chip does not power up (%s)" % e.strerror)
+
+    def band(self):
+        try:
+            return int(self._r("region_bottom_frequency")), int(self._r("region_top_frequency"))
+        except (OSError, ValueError):
+            return BAND
+
+    def _set(self, khz):
+        import struct
+        self._ioctl(VIDIOC_S_FREQUENCY, struct.pack("III8x", 0, V4L2_TUNER_RADIO, khz * 16))      # units of 62.5 Hz
+
+    def tune(self, khz):
+        if time.monotonic() - self._asked > self.renew:      # the enabler powers the chip down when nobody asks for a while
+            self._ask()
+            self._power()
+        try:
+            self._set(khz)
+        except OSError:
+            self._ask()
+            self._power()
+            time.sleep(0.3)
+            try:
+                self._set(khz)
+            except OSError:
+                raise RadioError("the receiver stopped answering at %s MHz" % mhz(khz))
+
+    def rssi(self):
+        try:
+            return int(self._r("fm_rssi"))
+        except (OSError, ValueError):
+            raise RadioError("the signal strength cannot be read")
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                self._mute(True)                             # powers the chip down
+            except OSError:
+                pass
+            os.close(self.fd)
+            self.fd = None
+
+
+def sweep(radio, freqs, settle=0.15, progress=None):
+    """Tune every frequency, wait, read the strength twice and keep the larger. Returns {khz: rssi}."""
+    levels = {}
+    for i, f in enumerate(freqs):
+        radio.tune(f)
+        time.sleep(settle)
+        a = radio.rssi()
+        time.sleep(settle / 2)
+        levels[f] = max(a, radio.rssi())
+        if progress:
+            progress(i + 1, len(freqs), f, levels)
+    return levels
+
+
+# ---- the text ----
+
+def bar(frac, width=16, full="#", empty="."):
+    """[####....]; for the font of gothi use full="=" and empty="-", which are equally wide ('#' is three times as wide as '.')."""
+    done = int(round(max(0.0, min(1.0, frac)) * width))
+    return "[" + full * done + empty * (width - done) + "]"
+
+
+def left(seconds):
+    seconds = int(seconds + 0.5)
+    return "%d s" % seconds if seconds < 90 else "%d min" % ((seconds + 30) // 60)
+
+
+def result_lines(levels, best, heard, narrow):
+    """Short lines (the screen of gothi is small): the result."""
+    out = []
+    if narrow:
+        out.append("No signal anywhere:")
+        out.append("plug in the headset")
+        out.append("(it is the antenna)")
+        out.append("")
+    out.append("Free channels (MHz)")
+    for f, own, worst in best:
+        out.append("%6s  %4d dBm" % (mhz(f), own))
+    out.append("")
+    out.append("Stations heard: %d" % len(heard))
+    for f, v in heard[:3]:
+        out.append("%6s  %4d dBm" % (mhz(f), v))
+    return out
+
+
+def tx_enabled():
+    try:
+        r = subprocess.run(["fmtx_client"], capture_output=True, text=True, timeout=10)
+        return "state=enabled" in (r.stdout + r.stderr)
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def main(argv=None, radio=None):
+    ap = argparse.ArgumentParser(prog="fm-scan", description="Find free FM channels with the receiver (never transmits).")
+    ap.add_argument("--blocks", action="store_true", help="blocks of short lines closed by an empty line (for gothi)")
+    ap.add_argument("--apply", action="store_true", help="set the frequency of the transmitter to the best channel (it stays off)")
+    ap.add_argument("--saved", action="store_true", help="print the free channels of the last full scan (one line) and exit")
+    ap.add_argument("--use", action="store_true", help="set the transmitter to the next free channel of the last scan (it stays off) and exit")
+    ap.add_argument("--from", dest="lo", type=int, help="first frequency in kHz")
+    ap.add_argument("--to", dest="hi", type=int, help="last frequency in kHz")
+    ap.add_argument("--step", type=int, default=100, help="kHz, default 100")
+    ap.add_argument("--settle", type=float, default=0.05, help="extra seconds the receiver gets to settle on a channel (tuning itself takes 0.3 s)")
+    args = ap.parse_args(argv)
+    say = sys.stdout
+
+    def block(lines):
+        # an empty line CLOSES a block for gothi, so there is none inside one
+        say.write("\n".join(ln for ln in lines if ln.strip()) + "\n\n")
+        say.flush()
+
+    def line(text):
+        say.write(text + "\n")
+        say.flush()
+
+    if args.saved:
+        free, when = load_saved()
+        if free:
+            line("Free: " + " ".join(mhz(f) for f in free))
+        return 0
+    if args.use:
+        out = use_saved()
+        say.write("\n".join(out) + "\n")
+        return 0 if out[0].startswith("Transmitter") else 1
+    if radio is None and tx_enabled():
+        msg = ["The transmitter is on.", "Switch it off first:", "the receiver cannot", "measure while you", "transmit."]
+        block(msg) if args.blocks else line(" ".join(msg))
+        return 1
+    bus = None
+
+    def on_term(*_):
+        raise KeyboardInterrupt()                          # gothi stops the page with SIGTERM: leave through the cleanup below
+    signal.signal(signal.SIGTERM, on_term)
+    try:
+        if radio is None:
+            if not os.path.exists("/usr/libexec/n900-fmrx-enabler") and not os.environ.get("FMSCAN_SYSFS"):
+                raise RadioError("the package n900-fmrx-enabler is not installed")
+            if not os.environ.get("FMSCAN_SYSFS"):
+                bus = Dbus()
+            radio = Receiver(bus=bus)
+        block(["Starting the", "FM receiver..."]) if args.blocks else line("Starting the FM receiver...")
+        radio.open()
+        lo, hi = radio.band()
+        lo = max(lo, args.lo) if args.lo else lo
+        hi = min(hi, args.hi) if args.hi else hi
+        freqs = list(range(lo, hi + 1, args.step))
+        if not freqs:
+            raise RadioError("nothing to scan")
+
+        started = time.monotonic()
+
+        def progress(i, n, f, levels):
+            eta = (time.monotonic() - started) / i * (n - i)
+            if args.blocks and (i % 4 == 0 or i == n):                      # a new block replaces the page: a bar that fills up and the time left
+                block(["Scanning the band", bar(i / n, 24, "=", "-"), "%d %%  %s MHz" % (100 * i // n, mhz(f)), "%s left" % left(eta),
+                       "Stations so far: %d" % len(stations(levels))])
+            elif not args.blocks and sys.stdout.isatty():
+                sys.stdout.write("\r%s %3d %%  %s MHz  %s left   " % (bar(i / n, 24), 100 * i // n, mhz(f), left(eta)))
+                sys.stdout.flush()
+        levels = sweep(radio, freqs, args.settle, progress)
+        if not args.blocks and sys.stdout.isatty():
+            sys.stdout.write("\r" + " " * 70 + "\r")
+        best, heard, narrow = rank(levels), stations(levels), no_antenna(levels)
+        lines = result_lines(levels, best, heard, narrow)
+        if not narrow:
+            save_scan(best, heard, full_band=(lo, hi) == radio.band() and args.lo is None and args.hi is None)
+            if best and (lo, hi) == radio.band() and args.lo is None and args.hi is None:
+                lines.append("Saved for the")
+                lines.append("transmitter")
+        if args.blocks:
+            block(lines)
+        else:
+            line("\n".join(lines))
+            if best:
+                line("")
+                line("Best: %s MHz" % mhz(best[0][0]))
+        if args.apply and best and not narrow:
+            subprocess.run(["fmtx_client", "-f%d" % best[0][0]], capture_output=True, timeout=10)
+            (block(["Transmitter set to", "%s MHz (still off)" % mhz(best[0][0])]) if args.blocks
+             else line("The transmitter is set to %s MHz (it stays off)." % mhz(best[0][0])))
+        return 0
+    except RadioError as e:
+        if args.blocks:
+            words, rows = str(e).split(), [""]
+            for w in words:                                               # wrap at 21 characters, at word boundaries
+                if len(rows[-1]) + len(w) + (1 if rows[-1] else 0) > 21:
+                    rows.append("")
+                rows[-1] += (" " if rows[-1] else "") + w
+            block(["Cannot scan:"] + rows + ["", "Plug in the headset", "(it is the antenna)", "and try again."])
+        else:
+            line("fm-scan: %s" % e)
+            line("Hint: plug in the headset (its cable is the antenna of the receiver) and try again.")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        try:
+            radio.close()
+        except Exception:
+            pass
+        if bus:
+            bus.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

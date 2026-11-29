@@ -1,0 +1,18 @@
+{
+  "title": "FM use free channel",
+  "type": "action",
+  "requires": [
+    "/usr/bin/fmtx_client",
+    "/usr/bin/fm-scan"
+  ],
+  "run": "/usr/bin/fm-scan --use",
+  "info": "/usr/bin/fm-scan --saved",
+  "timeout": 20,
+  "deed": "fmuse_run",
+  "deeds": {
+    "fmuse_run": {
+      "group": "modules",
+      "xp": 1
+    }
+  }
+}

@@ -7,7 +7,7 @@
   "status": "fmtx_client 2>&1 | grep -q '^state=enabled$'",
   "start": "fmtx_client -p1",
   "stop": "fmtx_client -p0",
-  "info": "fmtx_client 2>&1 | sed -n 's/^rds_ps=\\(.*[^ ]\\) *$/Name: \\1/p'",
+  "info": "fmtx_client 2>&1 | sed -n 's/^rds_ps=\\(.*[^ ]\\) *$/Name: \\1/p'; /usr/bin/fm-scan --saved 2>/dev/null",
   "labels": {
     "on": "ON AIR",
     "off": "OFF"

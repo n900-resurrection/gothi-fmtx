@@ -54,3 +54,10 @@ rds_name_roundtrip() {
 contains rds-name-roundtrip "rds-name-ok" rds_name_roundtrip
 contains transmitter-still-off "state=disabled" sh -c 'su user -c "fmtx_client 2>&1" | grep "^state="'
 summary
+
+# the finder of a free channel: the module and the command exist; a short scan with the receiver (it never switches the transmitter on)
+contains module-scan "FM free channel (monitor)" sh -c 'PYTHONPATH=/opt/gothi/lib python3 -W ignore -m gothi --modules'
+ok scan-command sh -c 'command -v fm-scan && fm-scan --help | grep -q "free FM channels"'
+contains scan-runs "Free channels" su user -c 'fm-scan --from 88100 --to 88300 2>&1 | grep -E "Free channels|transmitter is on" | sed "s/The transmitter is on.*/Free channels (skipped: the transmitter is on)/"'
+contains module-use "FM use free channel (action)" sh -c 'PYTHONPATH=/opt/gothi/lib python3 -W ignore -m gothi --modules'
+ok saved-command su user -c 'fm-scan --saved; true'

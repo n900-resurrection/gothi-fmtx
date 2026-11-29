@@ -1,0 +1,16 @@
+{
+  "title": "FM free channel",
+  "type": "monitor",
+  "requires": [
+    "/opt/python3/bin/python3",
+    "/usr/libexec/n900-fmrx-enabler"
+  ],
+  "run": "/opt/python3/bin/python3 {dir}/fm-scan --blocks",
+  "deed": "fmscan_view",
+  "deeds": {
+    "fmscan_view": {
+      "group": "modules",
+      "xp": 2
+    }
+  }
+}
